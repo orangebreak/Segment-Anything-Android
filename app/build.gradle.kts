@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "io.shubham0204.sam_android"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "io.shubham0204.sam_android"
@@ -74,4 +74,8 @@ dependencies {
     androidTestImplementation(libs.androidx.ui.test.junit4)
     debugImplementation(libs.androidx.ui.tooling)
     debugImplementation(libs.androidx.ui.test.manifest)
+
+    // Add this for TensorFlow Lite
+    implementation("org.tensorflow:tensorflow-lite-support:0.4.4")
+    implementation("org.tensorflow:tensorflow-lite-task-vision:0.4.4") // The Task library simplifies image processing
 }

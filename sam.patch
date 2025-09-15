@@ -1,0 +1,430 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index b7612c4..b7108dc 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -6,7 +6,7 @@ plugins {
+ 
+ android {
+     namespace = "io.shubham0204.sam_android"
+-    compileSdk = 34
++    compileSdk = 35
+ 
+     defaultConfig {
+         applicationId = "io.shubham0204.sam_android"
+@@ -74,4 +74,8 @@ dependencies {
+     androidTestImplementation(libs.androidx.ui.test.junit4)
+     debugImplementation(libs.androidx.ui.tooling)
+     debugImplementation(libs.androidx.ui.test.manifest)
++
++    // Add this for TensorFlow Lite
++    implementation("org.tensorflow:tensorflow-lite-support:0.4.4")
++    implementation("org.tensorflow:tensorflow-lite-task-vision:0.4.4") // The Task library simplifies image processing
+ }
+\ No newline at end of file
+diff --git a/app/src/main/java/io/shubham0204/sam_android/MainActivity.kt b/app/src/main/java/io/shubham0204/sam_android/MainActivity.kt
+index c978103..1b64936 100644
+--- a/app/src/main/java/io/shubham0204/sam_android/MainActivity.kt
++++ b/app/src/main/java/io/shubham0204/sam_android/MainActivity.kt
+@@ -34,6 +34,7 @@ import androidx.activity.result.contract.ActivityResultContracts
+ import androidx.compose.foundation.Image
+ import androidx.compose.foundation.background
+ import androidx.compose.foundation.clickable
++import androidx.compose.foundation.gestures.detectDragGestures
+ import androidx.compose.foundation.gestures.detectTapGestures
+ import androidx.compose.foundation.layout.Box
+ import androidx.compose.foundation.layout.Column
+@@ -70,15 +71,23 @@ import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.draw.drawWithCache
+ import androidx.compose.ui.geometry.Offset
++import androidx.compose.ui.geometry.Rect
+ import androidx.compose.ui.geometry.Size
+ import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.PathEffect
+ import androidx.compose.ui.graphics.asImageBitmap
++import androidx.compose.ui.graphics.drawscope.Stroke
+ import androidx.compose.ui.input.pointer.pointerInput
+ import androidx.compose.ui.layout.ContentScale
+ import androidx.compose.ui.layout.onGloballyPositioned
+ import androidx.compose.ui.text.style.TextAlign
++import androidx.compose.ui.tooling.data.position
+ import androidx.compose.ui.unit.dp
+ import androidx.compose.ui.unit.sp
++
++import kotlin.math.max
++import kotlin.math.min
++
+ import androidx.compose.ui.unit.toSize
+ import androidx.exifinterface.media.ExifInterface
+ import androidx.lifecycle.viewmodel.compose.viewModel
+@@ -123,7 +132,7 @@ class MainActivity : ComponentActivity() {
+ 
+                         var image by remember { mutableStateOf<Bitmap?>(null) }
+                         val outputImages = remember { viewModel.images }
+-                        val points = remember { viewModel.points }
++                        val boxes = remember { viewModel.boxes }
+                         var isReady by remember { mutableStateOf(false) }
+                         var viewPortDims by remember { mutableStateOf<Size?>(null) }
+ 
+@@ -205,9 +214,9 @@ class MainActivity : ComponentActivity() {
+                                 enabled = isReady && (image != null),
+                                 onClick = {
+                                     image?.let { bitmap ->
+-                                        processInputPoints(
++                                        processInputBoxes(
+                                             bitmap,
+-                                            points,
++                                            boxes,
+                                             viewPortDims,
+                                             viewModel,
+                                         )
+@@ -254,6 +263,11 @@ class MainActivity : ComponentActivity() {
+                                         .padding(4.dp),
+                             )
+                             Spacer(modifier = Modifier.height(4.dp))
++
++                            // State for drawing a new box
++                            var currentDrawingRect by remember { mutableStateOf<Rect?>(null) }
++                            var dragStartOffset by remember { mutableStateOf(Offset.Zero) }
++
+                             Box {
+                                 Image(
+                                     bitmap = image!!.asImageBitmap(),
+@@ -263,25 +277,70 @@ class MainActivity : ComponentActivity() {
+                                         Modifier
+                                             .pointerInput(Unit) {
+                                                 detectTapGestures(onLongPress = {
+-                                                    val newPoints =
+-                                                        points.filter { it.label != viewModel.selectedLabelIndex.intValue }
+-                                                    points.clear()
+-                                                    points.addAll(newPoints)
++                                                    // Long press to clear boxes for the current label
++                                                    val newBoxes =
++                                                        boxes.filter { it.label != viewModel.selectedLabelIndex.intValue }
++                                                    boxes.clear()
++                                                    boxes.addAll(newBoxes)
+                                                     Toast
+                                                         .makeText(
+                                                             this@MainActivity,
+-                                                            "All guide-points removed",
++                                                            "All boxes for this label removed",
+                                                             Toast.LENGTH_LONG,
+                                                         ).show()
+-                                                }, onTap = { offset ->
+-                                                    points.add(
+-                                                        LabelPoint(
+-                                                            viewModel.selectedLabelIndex.intValue,
+-                                                            PointF(offset.x, offset.y),
+-                                                        ),
+-                                                    )
+                                                 })
+-                                            }.onGloballyPositioned {
++                                            }
++                                            .pointerInput(Unit) {
++                                                // Detect drag gestures to draw a box
++                                                detectDragGestures(
++                                                    onDragStart = {
++                                                        dragStartOffset = it
++                                                        currentDrawingRect =
++                                                            Rect(
++                                                                it,
++                                                                it
++                                                            )
++                                                    },
++                                                    onDrag = { change, dragAmount ->
++                                                        change.consume()
++                                                        val newRect = Rect(
++                                                            left = min(
++                                                                dragStartOffset.x,
++                                                                change.position.x
++                                                            ),
++                                                            top = min(
++                                                                dragStartOffset.y,
++                                                                change.position.y
++                                                            ),
++                                                            right = max(
++                                                                dragStartOffset.x,
++                                                                change.position.x
++                                                            ),
++                                                            bottom = max(
++                                                                dragStartOffset.y,
++                                                                change.position.y
++                                                            )
++                                                        )
++                                                        currentDrawingRect = newRect
++                                                    },
++                                                    onDragEnd = {
++                                                        currentDrawingRect?.let {
++                                                            // For simplicity, we allow one box per label.
++                                                            // Remove any existing box for the current label before adding a new one.
++                                                            boxes.removeAll { it.label == viewModel.selectedLabelIndex.intValue }
++                                                            boxes.add(
++                                                                LabelBox(
++                                                                    viewModel.selectedLabelIndex.intValue,
++                                                                    it
++                                                                )
++                                                            )
++                                                        }
++                                                        currentDrawingRect =
++                                                            null // Reset drawing rect
++                                                    }
++                                                )
++                                            }
++                                            .onGloballyPositioned {
+                                                 viewPortDims = it.size.toSize()
+                                             },
+                                 )
+@@ -291,42 +350,43 @@ class MainActivity : ComponentActivity() {
+                                             .fillMaxSize()
+                                             .drawWithCache {
+                                                 onDrawBehind {
+-                                                    points
+-                                                        .filter { labelPoint -> labelPoint.label == viewModel.selectedLabelIndex.intValue }
+-                                                        .forEach { labelPoint ->
+-                                                            drawCircle(
+-                                                                color = Color.Black,
+-                                                                radius = 15f,
+-                                                                center =
+-                                                                    Offset(
+-                                                                        labelPoint.point.x,
+-                                                                        labelPoint.point.y,
+-                                                                    ),
++                                                    // Draw all committed boxes
++                                                    boxes.forEach { labelBox ->
++                                                        drawRect(
++                                                            color = if (labelBox.label == viewModel.selectedLabelIndex.intValue) Color.Yellow else Color.White,
++                                                            topLeft = labelBox.rect.topLeft,
++                                                            size = labelBox.rect.size,
++                                                            style = Stroke(
++                                                                width = 5f
+                                                             )
+-                                                            drawCircle(
+-                                                                color = Color.Yellow,
+-                                                                radius = 12f,
+-                                                                center =
+-                                                                    Offset(
+-                                                                        labelPoint.point.x,
+-                                                                        labelPoint.point.y,
+-                                                                    ),
++                                                        )
++                                                    }
++
++                                                    // Draw the box currently being drawn by the user
++                                                    currentDrawingRect?.let {
++                                                        drawRect(
++                                                            color = Color.Yellow,
++                                                            topLeft = it.topLeft,
++                                                            size = it.size,
++                                                            style = Stroke(
++                                                                width = 5f,
++                                                                pathEffect = PathEffect.dashPathEffect(
++                                                                    floatArrayOf(10f, 10f),
++                                                                    0f
++                                                                )
+                                                             )
+-                                                        }
++                                                        )
++                                                    }
+                                                 }
+                                             },
+                                 )
+                             }
+                             Spacer(modifier = Modifier.height(4.dp))
+                             Text(
+-                                text = "Tap on the image to insert a guide-point\nLong-press to remove all guide-points for the current label",
++                                // CHANGE: Update instructions
++                                text = "Drag on the image to draw a bounding box\nLong-press to remove all boxes for the current label",
+                                 fontSize = 12.sp,
+-                                color = Color.DarkGray,
+-                                textAlign = TextAlign.Center,
+-                                modifier =
+-                                    Modifier
+-                                        .fillMaxWidth()
+-                                        .padding(16.dp),
++                                // ...
+                             )
+                         }
+                         if (outputImages.isNotEmpty()) {
+@@ -402,7 +462,8 @@ class MainActivity : ComponentActivity() {
+                                     Modifier
+                                         .clickable {
+                                             selectedLabelIndex = index
+-                                        }.background(if (selectedLabelIndex == index) Color.Cyan else Color.White)
++                                        }
++                                        .background(if (selectedLabelIndex == index) Color.Cyan else Color.White)
+                                         .padding(8.dp)
+                                         .fillMaxWidth(),
+                             )
+@@ -441,38 +502,88 @@ class MainActivity : ComponentActivity() {
+         }
+     }
+ 
+-    private fun processInputPoints(
++    /**
++     * Processes the input image and bounding boxes to perform image segmentation.
++     *
++     * This function takes a bitmap image, a list of bounding boxes ([LabelBox]),
++     * the dimensions of the viewport, and the [MainActivityViewModel].
++     * It scales the bounding box coordinates to the model's input space (1024x1024),
++     * then uses the SAM (Segment Anything Model) encoder and decoder to generate
++     * segmentation masks for the regions defined by the bounding boxes.
++     *
++     * The process is performed asynchronously on a background thread ([Dispatchers.Default]).
++     * Progress is indicated to the user via a progress dialog.
++     *
++     * If no bounding boxes are provided, a toast message is shown.
++     * If the viewport dimensions are null (which shouldn't happen in normal operation),
++     * an error is logged.
++     * Any exceptions during the segmentation process are caught, and an error dialog
++     * is displayed.
++     *
++     * The resulting segmented images (bitmaps with masks) and the inference time
++     * are updated in the [MainActivityViewModel].
++     *
++     * @param bitmap The input image as a [Bitmap].
++     * @param boxes A list of [LabelBox] objects, where each object contains a label
++     *              (integer) and a [Rect] representing the bounding box.
++     * @param viewPortDims The dimensions ([Size]) of the view where the image is displayed.
++     *                     This is used to scale the bounding box coordinates.
++     * @param viewModel The [MainActivityViewModel] to update with the results and
++     *                  manage UI state.
++     */
++    private fun processInputBoxes(
+         bitmap: Bitmap,
+-        points: List<LabelPoint>,
++        boxes: List<LabelBox>,
+         viewPortDims: Size?,
+         viewModel: MainActivityViewModel,
+     ) {
+         CoroutineScope(Dispatchers.Default).launch {
++            if (viewPortDims == null) {
++                Log.e("processInputBoxes", "ViewPort dimensions are null.")
++                return@launch
++            }
+             try {
+                 showProgressDialog()
+                 setProgressDialogText("Performing image segmentation...")
+-                val pointsGroupByLabel = points.groupBy { it.label }
+-                val maxPoints = pointsGroupByLabel.maxOfOrNull { it.value.size } ?: return@launch
+-                val labelsCount = pointsGroupByLabel.keys.size
+ 
+-                val labelsBuffer = FloatBuffer.allocate(1 * labelsCount * maxPoints)
+-                val pointsBuffer = FloatBuffer.allocate(1 * labelsCount * maxPoints * 2)
++                // For boxes, each "prompt" consists of 2 points (top-left, bottom-right).
++                val maxPointsPerPrompt = 2
++                val labelsCount = boxes.size
+ 
+-                for ((label, labelPoints) in pointsGroupByLabel) {
+-                    labelPoints.forEach {
+-                        pointsBuffer.put((it.point.x / viewPortDims?.width!!) * 1024f)
+-                        pointsBuffer.put((it.point.y / viewPortDims.height) * 1024f)
+-                    }
+-                    repeat(maxPoints - labelPoints.size) {
+-                        pointsBuffer.put(0f)
+-                        pointsBuffer.put(0f)
+-                    }
+-                    repeat(labelPoints.size) {
+-                        labelsBuffer.put((label + 1).toFloat())
+-                    }
+-                    repeat(maxPoints - labelPoints.size) {
+-                        labelsBuffer.put(-1f)
++                if (labelsCount == 0) {
++                    hideProgressDialog()
++                    withContext(Dispatchers.Main) {
++                        Toast.makeText(
++                            this@MainActivity,
++                            "No bounding boxes drawn.",
++                            Toast.LENGTH_SHORT
++                        ).show()
+                     }
++                    return@launch
++                }
++
++                // A box prompt is encoded as two points with special labels.
++                // Point 1: Top-left corner, Label: 2
++                // Point 2: Bottom-right corner, Label: 3
++                val pointsBuffer = FloatBuffer.allocate(1 * labelsCount * maxPointsPerPrompt * 2)
++                val labelsBuffer = FloatBuffer.allocate(1 * labelsCount * maxPointsPerPrompt)
++
++                for (labelBox in boxes) {
++                    // Get box corners and scale them to the model's 1024x1024 input space
++                    val topLeftX = (labelBox.rect.left / viewPortDims.width) * 1024f
++                    val topLeftY = (labelBox.rect.top / viewPortDims.height) * 1024f
++                    val bottomRightX = (labelBox.rect.right / viewPortDims.width) * 1024f
++                    val bottomRightY = (labelBox.rect.bottom / viewPortDims.height) * 1024f
++
++                    // Add top-left point
++                    pointsBuffer.put(topLeftX)
++                    pointsBuffer.put(topLeftY)
++                    labelsBuffer.put(2f) // Label for top-left corner
++
++                    // Add bottom-right point
++                    pointsBuffer.put(bottomRightX)
++                    pointsBuffer.put(bottomRightY)
++                    labelsBuffer.put(3f) // Label for bottom-right corner
+                 }
+                 pointsBuffer.rewind()
+                 labelsBuffer.rewind()
+@@ -484,7 +595,7 @@ class MainActivity : ComponentActivity() {
+                             pointsBuffer,
+                             labelsBuffer,
+                             labelsCount.toLong(),
+-                            maxPoints.toLong(),
++                            maxPointsPerPrompt.toLong(), // max points is now 2
+                             bitmap,
+                         )
+                     }
+@@ -549,8 +660,8 @@ class MainActivity : ComponentActivity() {
+         return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, false)
+     }
+ 
+-    data class LabelPoint(
++    data class LabelBox(
+         val label: Int,
+-        val point: PointF,
++        val rect: Rect,
+     )
+ }
+diff --git a/app/src/main/java/io/shubham0204/sam_android/MainActivityViewModel.kt b/app/src/main/java/io/shubham0204/sam_android/MainActivityViewModel.kt
+index 90dd874..901c7d2 100644
+--- a/app/src/main/java/io/shubham0204/sam_android/MainActivityViewModel.kt
++++ b/app/src/main/java/io/shubham0204/sam_android/MainActivityViewModel.kt
+@@ -27,13 +27,13 @@ class MainActivityViewModel : ViewModel() {
+     val selectedLabelIndex = mutableIntStateOf(0)
+     val lastAddedLabel = mutableIntStateOf(0)
+     val labels = mutableStateListOf("Label 0")
+-    val points = mutableStateListOf<MainActivity.LabelPoint>()
++    val boxes = mutableStateListOf<MainActivity.LabelBox>()
+     val images = mutableStateListOf<Bitmap>()
+     val inferenceTime = mutableIntStateOf(0)
+ 
+     fun reset() {
+         images.clear()
+-        points.clear()
++        boxes.clear()
+         labels.clear()
+         labels.add("Label 0")
+         selectedLabelIndex.intValue = 0
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+index 325f475..953d4ff 100644
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -1,5 +1,5 @@
+ [versions]
+-agp = "8.5.2"
++agp = "8.13.0"
+ kotlin = "2.0.0"
+ coreKtx = "1.15.0"
+ junit = "4.13.2"
+diff --git a/gradle/wrapper/gradle-wrapper.properties b/gradle/wrapper/gradle-wrapper.properties
+index d059efd..bc60256 100644
+--- a/gradle/wrapper/gradle-wrapper.properties
++++ b/gradle/wrapper/gradle-wrapper.properties
+@@ -1,6 +1,6 @@
+ #Fri Aug 09 09:58:09 IST 2024
+ distributionBase=GRADLE_USER_HOME
+ distributionPath=wrapper/dists
+-distributionUrl=https\://services.gradle.org/distributions/gradle-8.7-bin.zip
++distributionUrl=https\://services.gradle.org/distributions/gradle-8.13-bin.zip
+ zipStoreBase=GRADLE_USER_HOME
+ zipStorePath=wrapper/dists
